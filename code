@@ -1,0 +1,146 @@
+# ================== Leak-free evaluation: two models (no BMI in main models) ==================
+library(tidyverse); library(data.table); library(janitor); library(caret)
+library(broom); library(pscl); library(pROC); library(glmnet); library(PRROC)
+
+set.seed(42)
+
+# ---- load & prep (same as before, but we'll EXCLUDE BMI/HEIGHT/WEIGHT from main models) ----
+df <- fread("~/Desktop/ObesityDataSet_raw_and_data_sinthetic.csv") |> as_tibble() |>
+  clean_names()
+
+# unify label
+nm <- names(df)
+nm <- gsub("^n_obeyesdad$", "nobesity", nm); nm <- gsub("nobeyesdad","nobesity", nm, fixed=TRUE)
+names(df) <- nm
+
+# binary label
+y <- tolower(df$nobesity)
+df$obese <- ifelse(y %in% c("obesity_type_i","obesity_type_ii","obesity_type_iii"), 1L,
+                   ifelse(y %in% c("normal_weight","insufficient_weight","overweight_level_i","overweight_level_ii"), 0L, NA))
+df <- df |> filter(!is.na(obese))
+
+# gender, ordinals, mtrans one-hot (same encodings as before)
+ord_enc <- function(x, lev) { as.integer(factor(tolower(as.character(x)), levels=tolower(lev), ordered=TRUE)) - 1L }
+safe_logloss <- function(prob, y, eps = 1e-15) {
+  p <- pmin(pmax(prob, eps), 1 - eps)
+  -mean(y * log(p) + (1 - y) * log(1 - p))
+}
+df <- df |>
+  mutate(
+    gender = tolower(gender),
+    gender_male = as.integer(gender %in% c("male","hombre","m")),
+    favc_bin  = ord_enc(favc,  c("no","yes")),
+    scc_bin   = ord_enc(scc,   c("no","yes")),
+    fcvc_ord  = as.integer(fcvc) - 1L,
+    ncp_ord   = as.integer(ncp)  - 1L,
+    ch2o_ord  = as.integer(ch2o) - 1L,
+    faf_ord   = as.integer(faf),
+    tue_ord   = as.integer(tue),
+    caec_ord  = ord_enc(caec, c("no","sometimes","frequently","always")),
+    calc_ord  = ord_enc(calc, c("no","sometimes","frequently","always"))
+  )
+
+if ("mtrans" %in% names(df)) {
+  mlev <- c("public_transportation","walking","automobile","motorbike","bike")
+  m_factor <- factor(tolower(df$mtrans), levels = mlev)
+  mm <- model.matrix(~ m_factor - 1)
+  colnames(mm) <- paste0("mtrans_", sub("^m_factor", "", colnames(mm)))
+  df <- bind_cols(df, as_tibble(mm))
+}
+
+# ---------------- split: TRAIN / VALID / TEST (60/20/20) ----------------
+idx_train <- createDataPartition(df$obese, p = 0.6, list = FALSE)
+train <- df[idx_train,]; rest <- df[-idx_train,]
+idx_valid <- createDataPartition(rest$obese, p = 0.5, list = FALSE)
+valid <- rest[idx_valid,]; test <- rest[-idx_valid,]
+
+# ---------------- feature sets ----------------
+life_cols <- c("favc_bin","fcvc_ord","ncp_ord","caec_ord","ch2o_ord","calc_ord","scc_bin","faf_ord","tue_ord",
+               grep("^mtrans_", names(df), value=TRUE))
+life_cols <- life_cols[life_cols %in% names(df)]
+
+demo_cols <- c("age","gender_male")
+# anthropometric columns if present (NOT used in main models)
+anth_cols <- intersect(c("bmi","weight","height"), names(df))
+
+stopifnot(length(life_cols) >= 6)
+
+# ------------- helper: metrics with threshold chosen on VALID -------------
+get_metrics <- function(prob, y, thr) {
+  pred <- ifelse(prob >= thr, 1L, 0L)
+  cm <- confusionMatrix(factor(pred, levels=c(0,1)), factor(y, levels=c(0,1)))
+  roc_obj <- roc(y, prob, quiet=TRUE)
+  pr <- pr.curve(scores.class0 = prob[y==1], scores.class1 = prob[y==0], curve = FALSE)
+  list(
+    thr = thr,
+    cm = cm$table,
+    acc = cm$overall["Accuracy"],
+    bal = cm$byClass["Balanced Accuracy"],
+    f1  = cm$byClass["F1"],
+    sens= cm$byClass["Sensitivity"],
+    spec= cm$byClass["Specificity"],
+    auc = as.numeric(auc(roc_obj)),
+    pr_auc = pr$auc.integral,
+    logloss = safe_logloss(prob, y)
+  )
+}
+print_metrics <- function(tag, m) {
+  cat(sprintf("\n[%s] thr=%.3f Acc=%.3f BalAcc=%.3f F1=%.3f Sens=%.3f Spec=%.3f AUC=%.3f PR-AUC=%.3f LogLoss=%.3f\n",
+              tag, m$thr, m$acc, m$bal, m$f1, m$sens, m$spec, m$auc, m$pr_auc, m$logloss))
+  print(m$cm)
+}
+
+# ---------------- Model A: Demographics + LIFESTYLE (no BMI/Weight/Height) ----------------
+form_A <- as.formula(paste("obese ~", paste(c(demo_cols, life_cols), collapse=" + ")))
+modA   <- glm(form_A, data=train, family=binomial())
+orA    <- tidy(modA, conf.int=TRUE, exponentiate=TRUE)
+
+# choose threshold on VALID (Youden on VALID)
+p_valid_A <- predict(modA, newdata=valid, type="response")
+thr_A <- coords(roc(valid$obese, p_valid_A, quiet=TRUE), "best", ret="threshold", best.method="youden")
+p_test_A  <- predict(modA, newdata=test,  type="response")
+mA <- get_metrics(p_test_A, test$obese, thr = as.numeric(thr_A))
+
+cat("\n--- Model A (Odds Ratios) ---\n"); print(orA)
+cat(sprintf("AIC=%.1f  McFadden R2=%.3f\n", AIC(modA), pscl::pR2(modA)[["McFadden"]]))
+print_metrics("Model A (TEST)", mA)
+
+# ---------------- Model B: Demographics + PCA(lifestyle) ----------------
+# Fit PCA on TRAIN lifestyle only
+X_tr <- train |> select(all_of(life_cols)) |> mutate(across(everything(), as.numeric)) |> scale()
+pca  <- prcomp(X_tr, center=TRUE, scale.=TRUE)
+k    <- max(1, sum((pca$sdev^2) > 1))   # Kaiser rule
+PC_tr <- as_tibble(predict(pca, X_tr)[,1:k]) |> setNames(paste0("PC",1:k))
+PC_va <- as_tibble(predict(pca, valid |> select(all_of(life_cols)))[,1:k]) |> setNames(paste0("PC",1:k))
+PC_te <- as_tibble(predict(pca, test  |> select(all_of(life_cols)))[,1:k]) |> setNames(paste0("PC",1:k))
+
+train_B <- bind_cols(train[, c("obese", demo_cols)], PC_tr)
+valid_B <- bind_cols(valid[, c("obese", demo_cols)], PC_va)
+test_B  <- bind_cols(test[,  c("obese", demo_cols)],  PC_te)
+
+form_B <- as.formula(paste("obese ~", paste(c(demo_cols, paste0("PC",1:k)), collapse=" + ")))
+modB   <- glm(form_B, data=train_B, family=binomial())
+orB    <- tidy(modB, conf.int=TRUE, exponentiate=TRUE)
+
+p_valid_B <- predict(modB, newdata=valid_B, type="response")
+thr_B <- coords(roc(valid_B$obese, p_valid_B, quiet=TRUE), "best", ret="threshold", best.method="youden")
+p_test_B  <- predict(modB, newdata=test_B,  type="response")
+mB <- get_metrics(p_test_B, test_B$obese, thr = as.numeric(thr_B))
+
+cat("\n--- Model B (Odds Ratios) ---\n"); print(orB)
+cat(sprintf("AIC=%.1f  McFadden R2=%.3f\n", AIC(modB), pscl::pR2(modB)[["McFadden"]]))
+print_metrics("Model B (TEST)", mB)
+
+# ---------------- OPTIONAL: “Upper bound” anthropometrics-only (will look near-perfect) -----
+if (length(anth_cols)) {
+  form_UP <- as.formula(paste("obese ~", paste(anth_cols, collapse=" + ")))
+  modUP   <- glm(form_UP, data=train, family=binomial())
+  pv      <- predict(modUP, newdata=valid, type="response")
+  thrUP   <- coords(roc(valid$obese, pv, quiet=TRUE), "best", ret="threshold")
+  pt      <- predict(modUP, newdata=test,  type="response")
+  mUP     <- get_metrics(pt, test$obese, thr = as.numeric(thrUP))
+  cat("\n[Optional] Anthropometrics-only baseline (circular, use as reference only)\n")
+  print_metrics("Upper Bound (TEST)", mUP)
+}
+
+cat("\n=== Finished: compare Model A vs Model B using TEST metrics (balanced accuracy/PR-AUC etc.). ===\n")
